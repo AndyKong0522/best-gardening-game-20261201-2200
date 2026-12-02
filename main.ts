@@ -1,220 +1,130 @@
-// Sunpatch grows through four seasons in a self-contained browser game.
-// The submission runner packages its static files and browser captures for make.fun.
+// Sunpatch grows through a short gardening season. Stage its browser game and
+// screenshots together so the competition dossier describes the same files.
+import * as disk from "node:fs";
+import * as paths from "node:path";
+import { fileURLToPath as localPath } from "node:url";
+import { buildDossier as assembleDossier, DossierError, INDEX_HTML as launchPage, INDEX_HTML_MAX_BYTES as pageBudget, readGameTree as inventoryGame } from "./vendor/makefun-game.ts";
 
-import {
-  closeSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readSync,
-  writeFileSync,
-} from 'node:fs';
-import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { buildDossier, DossierError, INDEX_HTML_MAX_BYTES } from './vendor/makefun-game.ts';
-
-const limits = {
-  text_max_bytes: 160 * 1024,
-  screenshots: { max: 4, max_bytes: 256 * 1024 },
+const entryFolder = paths.dirname(localPath(import.meta.url));
+const stageFolder = paths.resolve(process.env.MAKEFUN_OUTPUT_DIR ?? "/output");
+const stagedGame = paths.join(stageFolder, "game");
+const stagedPhotos = paths.join(stageFolder, "screenshots");
+const competitionBudget = {
+  game_path_max_bytes: 1_000,
+  game_max_bytes: 50_331_648,
   game_max_files: 993,
-  game_max_bytes: 48 * 1024 * 1024,
-  game_path_max_bytes: 1000,
-};
+  screenshots: { max_bytes: 262_144, max: 4 },
+  text_max_bytes: 163_840,
+} as const;
 
-const captureName = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
-const pngSignature = Buffer.from('89504e470d0a1a0a', 'hex');
-const jpegSignature = Buffer.from('ffd8ff', 'hex');
-const number = new Intl.NumberFormat('en-US');
+function stageInputs(): void {
+  disk.mkdirSync(stageFolder, { recursive: true });
+  const copyOptions = { recursive: true, verbatimSymlinks: true };
+  disk.cpSync(paths.join(entryFolder, "game"), stagedGame, copyOptions);
 
-type MeasuredFile = { path: string; size: number };
+  const photoSource = paths.join(entryFolder, "screenshots");
+  const sourceInfo = disk.lstatSync(photoSource, { throwIfNoEntry: false });
+  if (sourceInfo) {
+    disk.cpSync(photoSource, stagedPhotos, copyOptions);
+  } else {
+    disk.mkdirSync(stagedPhotos, { recursive: true });
+  } // A fresh output gets an empty folder when there are no source screenshots.
+} // stageInputs
 
-function stage(source: string, destination: string): void {
-  const captures = join(source, 'screenshots');
-  const stagedCaptures = join(destination, 'screenshots');
-  mkdirSync(destination, { recursive: true });
-  cpSync(join(source, 'game'), join(destination, 'game'), { recursive: true });
-  mkdirSync(stagedCaptures, { recursive: true });
-  if (existsSync(captures)) {
-    cpSync(captures, stagedCaptures, { recursive: true });
-  }
-}
+function describeGame(): string[] {
+  const inventory = inventoryGame(stagedGame);
+  const findings = [`game/ has ${inventory.count} entries (files and folders) totaling ${inventory.totalBytes} bytes.`];
+  const landingFile = inventory.files.find(({ path }) => path === launchPage);
+  if (!landingFile) {
+    findings.push(`Put a regular ${launchPage} file directly inside game/.`);
+  } else if (landingFile.bytes > pageBudget) {
+    findings.push(`game/${launchPage} is ${landingFile.bytes} bytes. Reduce it to ${pageBudget} bytes or less.`);
+  } // The browser needs a root page within its own size cap.
 
-function inspectPath(path: string, label: string, issues: string[]) {
+  const excessEntries = inventory.count - competitionBudget.game_max_files;
+  if (excessEntries > 0) findings.push(`Remove at least ${excessEntries} entries from game/ to meet the ${competitionBudget.game_max_files}-entry cap.`);
+  const excessBytes = inventory.totalBytes - competitionBudget.game_max_bytes;
+  if (excessBytes > 0) {
+    findings.push(`Reduce game/ by at least ${excessBytes} bytes to meet the ${competitionBudget.game_max_bytes}-byte cap.`);
+    const largest = inventory.files.slice().sort((left, right) => right.bytes - left.bytes).slice(0, 5);
+    for (const item of largest) findings.push(`Large file: game/${item.path} (${item.bytes} bytes).`);
+  } // Show which files offer the biggest savings.
+
+  const relativeNames = inventory.directories.concat(inventory.files.map((item) => item.path));
+  for (const relativeName of relativeNames) {
+    const pathBytes = Buffer.byteLength(relativeName, "utf8");
+    if (pathBytes > competitionBudget.game_path_max_bytes) {
+      findings.push(`Shorten game/${relativeName}. Its relative path takes ${pathBytes} bytes and the cap is ${competitionBudget.game_path_max_bytes}.`);
+    } // Count UTF-8 bytes so multibyte filenames are measured correctly.
+  } // Include directory names as well as file names.
+  return findings;
+} // describeGame
+
+function photoSignature(filename: string): "PNG" | "JPEG" | undefined {
+  const prefix = Buffer.alloc(8);
+  const descriptor = disk.openSync(filename, "r");
   try {
-    return lstatSync(path);
-  } catch {
-    issues.push(label + ' is missing or could not be inspected.');
-  }
-}
-
-function readDirectory(path: string, label: string, issues: string[]) {
-  try {
-    return readdirSync(path, { withFileTypes: true });
-  } catch {
-    issues.push(label + ' could not be listed.');
-    return [];
-  }
-}
-
-function spaceUsed(bytes: number): string {
-  return number.format(bytes) + ' bytes';
-}
-
-function inspectGame(root: string, issues: string[]): void {
-  const tree = join(root, 'game');
-  const rootEntry = inspectPath(tree, 'game/', issues);
-  if (!rootEntry) return;
-  if (!rootEntry.isDirectory()) {
-    issues.push('game/ must be a directory of static files.');
-    return;
-  }
-
-  const pending = [''];
-  const descendants = new Map<string, number>();
-  const files: MeasuredFile[] = [];
-  let entries = 0;
-  let totalBytes = 0;
-  let oversizedPaths = 0;
-  let sawPageEntry = false;
-
-  while (pending.length > 0) {
-    const folder = pending.pop()!;
-    const prefix = folder ? folder + '/' : '';
-    for (const item of readDirectory(join(tree, folder), 'game/' + prefix, issues)) {
-      const relative = prefix + item.name;
-      const shown = 'game/' + relative;
-      entries += 1;
-      if (folder) {
-        const top = folder.split('/')[0];
-        descendants.set(top, (descendants.get(top) ?? 0) + 1);
-      }
-
-      const pathBytes = Buffer.byteLength(relative);
-      if (pathBytes > limits.game_path_max_bytes) {
-        oversizedPaths += 1;
-        if (oversizedPaths <= 5) {
-          issues.push(shown + ' uses ' + spaceUsed(pathBytes) + ' of path length. The limit is ' +
-            spaceUsed(limits.game_path_max_bytes) + '.');
-        }
-      }
-
-      const isPage = relative === 'index.html';
-      if (isPage) sawPageEntry = true;
-      const info = inspectPath(join(tree, relative), shown, issues);
-      if (!info) continue;
-      if (isPage) {
-        if (!info.isFile()) issues.push('game/index.html must be a regular file.');
-        else if (info.size > INDEX_HTML_MAX_BYTES) {
-          issues.push('game/index.html takes ' + spaceUsed(info.size) + '. The page limit is ' +
-            spaceUsed(INDEX_HTML_MAX_BYTES) + '.');
-        }
-      }
-
-      if (info.isDirectory()) pending.push(relative);
-      else if (info.isFile()) {
-        totalBytes += info.size;
-        files.push({ path: shown, size: info.size });
-      } else {
-        issues.push(shown + ' is a link or special file. The game can contain plain files and directories.');
-      }
-    }
-  }
-
-  if (!sawPageEntry) issues.push('Place index.html at the root of game/ so the browser can open it.');
-  if (oversizedPaths > 5) {
-    issues.push(number.format(oversizedPaths - 5) + ' more game paths exceed the path limit.');
-  }
-  if (entries > limits.game_max_files) {
-    issues.push('game/ contains ' + number.format(entries) + ' entries. The limit is ' +
-      number.format(limits.game_max_files) + ', counting both files and folders.');
-    const busiest = [...descendants].sort((a, b) => b[1] - a[1]).slice(0, 3);
-    if (busiest.length) {
-      issues.push('Largest branches by entry count: ' + busiest.map(([name, count]) =>
-        'game/' + name + '/ (' + number.format(count) + ')').join(', '));
-    }
-  }
-  if (totalBytes > limits.game_max_bytes) {
-    issues.push('The files under game/ use ' + spaceUsed(totalBytes) + '. The limit is ' +
-      spaceUsed(limits.game_max_bytes) + '.');
-    const largest = files.sort((a, b) => b.size - a.size).slice(0, 3);
-    issues.push('Largest files: ' + largest.map(file => file.path +
-      ' (' + spaceUsed(file.size) + ')').join(', '));
-  }
-}
-
-function hasImageSignature(path: string): boolean {
-  const header = Buffer.alloc(pngSignature.length);
-  const handle = openSync(path, 'r');
-  try {
-    const bytesRead = readSync(handle, header, 0, header.length, 0);
-    return header.equals(pngSignature) ||
-      (bytesRead >= jpegSignature.length && header.subarray(0, jpegSignature.length).equals(jpegSignature));
+    const bytesRead = disk.readSync(descriptor, prefix, 0, prefix.length, 0);
+    if (bytesRead === 8 && prefix.toString("hex") === "89504e470d0a1a0a") return "PNG";
+    if (bytesRead >= 3 && prefix.toString("hex", 0, 3) === "ffd8ff") return "JPEG";
+    return undefined; // A signature check can flag the wrong format without loading the image.
   } finally {
-    closeSync(handle);
-  }
-}
+    disk.closeSync(descriptor);
+  } // Release the screenshot even if its header could not be read.
+} // photoSignature
 
-function inspectCaptures(root: string, issues: string[]): void {
-  const folder = join(root, 'screenshots');
-  const folderEntry = inspectPath(folder, 'screenshots/', issues);
-  if (!folderEntry) return;
-  if (!folderEntry.isDirectory()) {
-    issues.push('screenshots/ must be a directory of PNG or JPEG captures.');
-    return;
-  }
+function describePhotos(): string[] {
+  const visible = disk.readdirSync(stagedPhotos).filter((name) => !name.startsWith(".")).sort();
+  const photoBudget = competitionBudget.screenshots;
+  const findings = [`screenshots/ has ${visible.length} visible entries. The competition asks for 3 or ${photoBudget.max} screenshots.`];
+  if (visible.length === 0) findings.push("Add PNG or JPEG screenshots of Sunpatch to screenshots/.");
+  if (visible.length > photoBudget.max) findings.push(`Remove at least ${visible.length - photoBudget.max} screenshot entries.`);
 
-  const captures = readDirectory(folder, 'screenshots/', issues)
-    .filter(entry => entry.isFile() && entry.name[0] !== '.')
-    .map(entry => entry.name)
-    .sort();
-
-  if (captures.length === 0) issues.push('Add browser captures to screenshots/. The first by name is the cover.');
-  if (captures.length > limits.screenshots.max) {
-    issues.push('screenshots/ contains ' + number.format(captures.length) + ' images. The limit is ' +
-      limits.screenshots.max + '. Files: ' + captures.join(', '));
-  }
-
-  for (const name of captures) {
-    const path = join(folder, name);
-    const shown = 'screenshots/' + name;
-    if (!captureName.test(name)) {
-      issues.push(shown + ' needs a name of 1–128 letters, digits, periods, underscores or hyphens. ' +
-        'Begin the name with a letter, digit or underscore.');
-    }
-    const info = inspectPath(path, shown, issues);
-    if (!info) continue;
-    if (info.size > limits.screenshots.max_bytes) {
-      issues.push(shown + ' takes ' + spaceUsed(info.size) + '. Each image can use up to ' +
-        spaceUsed(limits.screenshots.max_bytes) + '.');
-    }
+  for (const name of visible) {
+    const label = `screenshots/${name}`;
+    if (!/^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/.test(name)) {
+      findings.push(`Rename ${label}. Use up to 128 letters, digits, dots, underscores or hyphens, and start with a letter, digit or underscore.`);
+    } // Hidden names are already excluded from the inventory.
+    const photoPath = paths.join(stagedPhotos, name);
     try {
-      if (!hasImageSignature(path)) issues.push(shown + ' lacks a PNG or JPEG signature.');
-    } catch {
-      issues.push(shown + ' could not be opened for image inspection.');
-    }
-  }
-}
+      const metadata = disk.lstatSync(photoPath);
+      if (!metadata.isFile()) {
+        findings.push(`${label} must be a regular screenshot file.`);
+        continue; // Check the entry itself before trying to open it.
+      } // Directories and links have no image header to inspect.
+      if (metadata.size > photoBudget.max_bytes) {
+        findings.push(`${label} is ${metadata.size - photoBudget.max_bytes} bytes over the ${photoBudget.max_bytes}-byte limit.`);
+      } // Report how much the image needs to shrink.
+      if (!photoSignature(photoPath)) {
+        findings.push(`${label} has no recognized PNG or JPEG header. Export it again as one of those formats.`);
+      } // The header is enough to flag an obviously unsuitable file.
+    } catch (photoError) {
+      findings.push(`Could not inspect ${label}: ${String(photoError)}`);
+    } // One unreadable image should never hide the other screenshot findings.
+  } // Inspect every visible screenshot entry.
+  return findings;
+} // describePhotos
 
-function packageSunpatch(): void {
-  const source = fileURLToPath(new URL('./', import.meta.url));
-  const output = resolve(process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
-  stage(source, output);
-  try {
-    const dossier = buildDossier(output, limits);
-    writeFileSync(join(output, 'dossier.json'), dossier);
-  } catch (error) {
-    if (!(error instanceof DossierError)) throw error;
-    const issues: string[] = [];
-    for (const inspect of [inspectGame, inspectCaptures]) {
-      try {
-        inspect(output, issues);
-      } catch (inspectionError) {
-        issues.push('Additional inspection stopped: ' + String(inspectionError));
-      }
-    }
-    console.error([
-      'Sunpatch could not write dossier.json.',
-      'Builder refusal: ' + error.message,
-      ...issues.map(issue => '  - ' + issue),
-    ].join('\n'));
-    process.exitCode = 1;
-  }
-}
+function explainRefusal(refusal: DossierError): void {
+  const report = [`Sunpatch dossier refused in ${stageFolder}`, refusal.message];
+  if (refusal.limit) report.push(`Limit reported by the builder: ${refusal.limit}`);
+  const inspections = [["game/", describeGame], ["screenshots/", describePhotos]] as const;
+  for (const [folder, inspect] of inspections) {
+    try {
+      report.push(...inspect());
+    } catch (inspectionError) {
+      report.push(`Could not finish inspecting ${folder}: ${String(inspectionError)}`);
+    } // Preserve the builder's refusal if an inventory is unreadable.
+  } // Inspect both staged folders, even when the builder stopped at the first issue.
+  console.error(report.join("\n"));
+} // explainRefusal
 
-packageSunpatch();
+stageInputs();
+try {
+  const dossierBytes = assembleDossier(stageFolder, competitionBudget);
+  disk.writeFileSync(paths.join(stageFolder, "dossier.json"), dossierBytes);
+} catch (problem) {
+  if (!(problem instanceof DossierError)) throw problem;
+  explainRefusal(problem);
+  process.exitCode = 1;
+} // Preserve the full stderr report before exiting with failure.

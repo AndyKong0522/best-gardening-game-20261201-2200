@@ -21,6 +21,7 @@ const scenes = new Map([
 
 const query = new URLSearchParams(window.location.search);
 const shot = query.get('shot');
+// A fixed seed keeps captured garden scenes reproducible across page loads.
 const seed = shot ? 1 : chooseSeed(query.get('seed'));
 const canvas = document.getElementById('game');
 const status = document.getElementById('status');
